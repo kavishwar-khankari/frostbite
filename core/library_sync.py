@@ -14,14 +14,15 @@ job runs every 10 minutes and handles that separately.
 import asyncio
 import logging
 import os
+from collections import defaultdict
 from datetime import datetime
 
 import httpx
 
 from config import settings
 from models.database import async_session_factory
-from models.tables import MediaItem
-from sqlalchemy import select
+from models.tables import DeletionCandidate, DeletionException, MediaItem
+from sqlalchemy import select, update
 
 logger = logging.getLogger(__name__)
 
@@ -76,12 +77,14 @@ def _extract_compact(item: dict, source: dict) -> dict:
     }
 
 
-async def _fetch_path_map() -> dict[str, dict]:
+async def _fetch_path_map() -> tuple[dict[str, dict], set[str], set[str]]:
     """
     Fetch all Jellyfin items page by page.
-    Returns {absolute_file_path: compact_dict}.
+    Return the path map, all reported IDs, and paths shared by multiple IDs.
     """
     path_map: dict[str, dict] = {}
+    seen_ids: set[str] = set()
+    ambiguous_paths: set[str] = set()
     base = settings.jellyfin_url.rstrip("/")
     headers = {
         "Authorization": f'MediaBrowser Token="{settings.jellyfin_api_key}"',
@@ -97,6 +100,7 @@ async def _fetch_path_map() -> dict[str, dict]:
                 params={
                     "Recursive": "true",
                     "IncludeItemTypes": "Movie,Episode",
+                    "CollapseBoxSetItems": "false",
                     "Fields": _JF_FIELDS,
                     "StartIndex": start,
                     "Limit": _JF_PAGE_SIZE,
@@ -106,14 +110,25 @@ async def _fetch_path_map() -> dict[str, dict]:
             data = resp.json()
 
             if total is None:
-                total = data.get("TotalRecordCount", 0)
+                total = data["TotalRecordCount"]
                 logger.info("Library sync: %d Jellyfin items to fetch", total)
+            elif total != data["TotalRecordCount"]:
+                raise RuntimeError("Jellyfin catalogue total changed while reading pages")
 
-            page = data.get("Items") or []
+            page = data["Items"]
+            if not page and start < total:
+                raise RuntimeError("Jellyfin catalogue ended before the reported total")
             for item in page:
+                item_id = item["Id"].replace("-", "")
+                if item_id in seen_ids:
+                    raise RuntimeError("Jellyfin catalogue returned a repeated item ID")
+                seen_ids.add(item_id)
                 for source in item.get("MediaSources") or []:
                     path = source.get("Path")
                     if path:
+                        previous = path_map.get(path)
+                        if previous is not None and previous["jellyfin_id"] != item_id:
+                            ambiguous_paths.add(path)
                         path_map[path] = _extract_compact(item, source)
 
             del data, page  # free memory immediately
@@ -122,8 +137,40 @@ async def _fetch_path_map() -> dict[str, dict]:
             if start >= (total or 0):
                 break
 
+    if len(seen_ids) != total:
+        raise RuntimeError("Jellyfin catalogue did not match its reported total")
     logger.info("Library sync: path map built (%d paths)", len(path_map))
-    return path_map
+    return path_map, seen_ids, ambiguous_paths
+
+
+async def _adopt_replaced_item(db, compact, seen_ids):
+    """Keep Frostbite's row and its history when Jellyfin alone changes an ID."""
+    result = await db.execute(
+        select(MediaItem).where(
+            MediaItem.file_path == compact["file_path"],
+            MediaItem.item_type == compact["item_type"],
+        ).limit(2)
+    )
+    matches = result.scalars().all()
+    if len(matches) != 1 or matches[0].jellyfin_id in seen_ids:
+        return None
+
+    item = matches[0]
+    if item.series_id != compact["series_id"]:
+        # A move between series could change the item's protections.
+        return None
+    old_id = item.jellyfin_id
+    new_id = compact["jellyfin_id"]
+    await db.execute(update(DeletionException).where(
+        DeletionException.scope == "item",
+        DeletionException.jellyfin_id == old_id,
+    ).values(jellyfin_id=new_id))
+    await db.execute(update(DeletionCandidate).where(
+        DeletionCandidate.media_item_id == item.id,
+        DeletionCandidate.jellyfin_id == old_id,
+    ).values(jellyfin_id=new_id))
+    item.jellyfin_id = new_id
+    return item
 
 
 async def run_library_sync() -> dict:
@@ -132,14 +179,15 @@ async def run_library_sync() -> dict:
     check per item is fast (local disk, no FUSE/cloud traversal).
     Returns {"total": N, "new": N, "updated": N, "removed": N}.
     """
-    path_map = await _fetch_path_map()
+    path_map, seen_jellyfin_ids, ambiguous_paths = await _fetch_path_map()
     stats = {"total": 0, "new": 0, "updated": 0, "removed": 0}
-    items = list(path_map.values())
-    seen_jellyfin_ids = {c["jellyfin_id"] for c in items}
+    items = defaultdict(list)
+    for compact in path_map.values():
+        items[compact["jellyfin_id"]].append(compact)
     logger.info("Library sync: upserting %d items...", len(items))
 
     async with async_session_factory() as db:
-        for i, compact in enumerate(items):
+        for i, (jellyfin_id, sources) in enumerate(items.items()):
             stats["total"] += 1
 
             # Yield to event loop every 100 items
@@ -153,9 +201,21 @@ async def run_library_sync() -> dict:
                     i, len(items), stats["new"], stats["updated"],
                 )
 
+            result = await db.execute(
+                select(MediaItem).where(MediaItem.jellyfin_id == jellyfin_id)
+            )
+            existing = result.scalar_one_or_none()
+            compact = sources[-1]
+            if existing:
+                # Jellyfin can group several files under one ID. Keep the
+                # physical file Frostbite already tracks for this row.
+                compact = next(
+                    (source for source in sources if source["file_path"] == existing.file_path),
+                    compact,
+                )
+            elif len(sources) == 1 and compact["file_path"] not in ambiguous_paths:
+                existing = await _adopt_replaced_item(db, compact, seen_jellyfin_ids)
             file_path = compact["file_path"]
-            if not file_path:
-                continue
 
             # Tier: translate Jellyfin's internal path to the host NAS path.
             # Jellyfin mounts media at jellyfin_media_root (e.g. /media_2),
@@ -169,11 +229,6 @@ async def run_library_sync() -> dict:
 
             # OpenDrive silently drops files with filenames > ~120 chars
             blocked = len(os.path.basename(file_path)) > 120
-
-            result = await db.execute(
-                select(MediaItem).where(MediaItem.jellyfin_id == compact["jellyfin_id"])
-            )
-            existing = result.scalar_one_or_none()
 
             if existing:
                 if existing.storage_tier == "deleted" and not os.path.exists(nas_path):
@@ -228,7 +283,7 @@ async def run_library_sync() -> dict:
         await db.commit()
 
         # --- Orphan cleanup: remove items Jellyfin no longer reports ---
-        if seen_jellyfin_ids:
+        if seen_jellyfin_ids and settings.library_sync_prune_missing:
             all_db_ids_result = await db.execute(
                 select(MediaItem.jellyfin_id)
             )

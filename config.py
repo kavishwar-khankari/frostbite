@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     # Jellyfin
     jellyfin_url: str = "https://jellyfin.techtronics.top"
     jellyfin_api_key: str = ""  # injected via Doppler → JELLYFIN_API_KEY
+    library_sync_prune_missing: bool = True
 
     # Tdarr
     tdarr_url: str = "http://tdarr-server.tdarr.svc.cluster.local:8265"
